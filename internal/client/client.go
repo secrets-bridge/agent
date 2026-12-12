@@ -41,6 +41,9 @@ type Client struct {
 	base        string
 	hc          *http.Client
 	fingerprint string
+	// transport reports the TLS of the latest control-plane response in
+	// the heartbeat (skills#125). Nil reports nothing.
+	transport func() *HeartbeatTransport
 }
 
 // New constructs a Client bound to the given Control Plane base URL.
@@ -67,6 +70,14 @@ func (c *Client) WithHTTPClient(hc *http.Client) *Client {
 // X-Agent-Key-Fingerprint on every agent-authenticated request.
 func (c *Client) WithKeyFingerprint(fp string) *Client {
 	c.fingerprint = fp
+	return c
+}
+
+// WithTransportReport sets where a heartbeat with a body reads the
+// negotiated TLS from (api#359). last returns nil until the first https
+// response.
+func (c *Client) WithTransportReport(last func() *HeartbeatTransport) *Client {
+	c.transport = last
 	return c
 }
 
@@ -107,6 +118,17 @@ type HeartbeatReport struct {
 	Status       string   `json:"status,omitempty"`
 	AgentVersion string   `json:"agent_version,omitempty"`
 	Capabilities []string `json:"capabilities,omitempty"`
+	// Transport is the TLS of the latest control-plane response. The
+	// client fills it in at send time from WithTransportReport.
+	Transport *HeartbeatTransport `json:"transport,omitempty"`
+}
+
+// HeartbeatTransport is a negotiated TLS version ("1.2", "1.3") and key
+// exchange group (an IANA TLS Supported Groups name) as the control plane
+// accepts it (api#359). Metadata only.
+type HeartbeatTransport struct {
+	TLSVersion  string `json:"tls_version"`
+	KeyExchange string `json:"key_exchange"`
 }
 
 // HeartbeatResult is the parsed 200 response for a heartbeat that carried a
@@ -125,6 +147,11 @@ type HeartbeatResult struct {
 func (c *Client) Heartbeat(ctx context.Context, agentID, agentSecret string, report *HeartbeatReport) (*HeartbeatResult, error) {
 	var body io.Reader = http.NoBody
 	if report != nil {
+		if c.transport != nil {
+			r := *report
+			r.Transport = c.transport()
+			report = &r
+		}
 		payload, err := json.Marshal(report)
 		if err != nil {
 			return nil, fmt.Errorf("client: marshal heartbeat body: %w", err)

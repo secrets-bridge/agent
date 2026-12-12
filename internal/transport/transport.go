@@ -1,7 +1,8 @@
 // Package transport builds the HTTPS client the agent runtime and the
 // enroll and rotate-key subcommands use to reach the control plane: https
-// only unless explicitly opted out for dev, TLS 1.2 minimum, an optional
-// pinned CA and SNI override, and no redirects.
+// only unless explicitly opted out for dev, TLS 1.2 minimum, post-quantum
+// key exchange preferred (required in strict mode), an optional pinned CA
+// and SNI override, and no redirects.
 package transport
 
 import (
@@ -22,6 +23,13 @@ type Options struct {
 	InsecureTransport bool
 	CAFile            string
 	TLSServerName     string
+	// RequirePQ is strict mode (SB_REQUIRE_PQ_TLS, skills#125): TLS 1.3
+	// with the X25519MLKEM768 hybrid key exchange only. A control plane
+	// that can't negotiate it fails the handshake.
+	RequirePQ bool
+	// Recorder, when set, records the TLS each control-plane response
+	// was received over.
+	Recorder *Recorder
 }
 
 // ValidateEndpoint enforces the transit-security posture:
@@ -71,12 +79,15 @@ func ValidateEndpoint(endpoint string, insecure bool) (*url.URL, error) {
 // same client, just without TLS — the transport is plain. The client
 // never follows redirects.
 func NewHTTPClient(cfg Options) (*http.Client, error) {
+	if cfg.RequirePQ && cfg.InsecureTransport {
+		return nil, errors.New("SB_REQUIRE_PQ_TLS and SB_INSECURE_TRANSPORT contradict each other: strict post-quantum TLS needs https://")
+	}
 	tlsCfg, err := buildTLSConfig(cfg)
 	if err != nil {
 		return nil, err
 	}
 
-	transport := &http.Transport{
+	base := &http.Transport{
 		TLSClientConfig:       tlsCfg,
 		ResponseHeaderTimeout: 30 * time.Second,
 		IdleConnTimeout:       60 * time.Second,
@@ -84,7 +95,7 @@ func NewHTTPClient(cfg Options) (*http.Client, error) {
 	}
 	return &http.Client{
 		Timeout:       30 * time.Second,
-		Transport:     transport,
+		Transport:     &observingTransport{next: base, requirePQ: cfg.RequirePQ, recorder: cfg.Recorder},
 		CheckRedirect: refuseRedirect,
 	}, nil
 }
@@ -112,6 +123,13 @@ func refuseRedirect(*http.Request, []*http.Request) error {
 func buildTLSConfig(cfg Options) (*tls.Config, error) {
 	tlsCfg := &tls.Config{
 		MinVersion: tls.VersionTLS12,
+		// Set explicitly so a GODEBUG can't silently drop the hybrid
+		// post-quantum group (skills#125).
+		CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.X25519, tls.CurveP256},
+	}
+	if cfg.RequirePQ {
+		tlsCfg.MinVersion = tls.VersionTLS13
+		tlsCfg.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768}
 	}
 	if cfg.TLSServerName != "" {
 		tlsCfg.ServerName = cfg.TLSServerName
