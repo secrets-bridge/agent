@@ -74,6 +74,9 @@ type Config struct {
 	InsecureTransport bool
 	CAFile            string
 	TLSServerName     string
+	// RequirePQTLS is strict mode (SB_REQUIRE_PQ_TLS, skills#125): only
+	// TLS 1.3 with the X25519MLKEM768 hybrid key exchange.
+	RequirePQTLS bool
 }
 
 // retryBackoff is an exponential backoff between attempts, capped at max.
@@ -163,17 +166,30 @@ func runAgent(args []string, stderr io.Writer) int {
 		"agent_id", id.AgentID,
 		"public_key_fingerprint", kp.Fingerprint)
 
+	recorder := transport.NewRecorder()
 	hc, err := transport.NewHTTPClient(transport.Options{
 		CPEndpoint:        cfg.CPEndpoint,
 		InsecureTransport: cfg.InsecureTransport,
 		CAFile:            cfg.CAFile,
 		TLSServerName:     cfg.TLSServerName,
+		RequirePQ:         cfg.RequirePQTLS,
+		Recorder:          recorder,
 	})
 	if err != nil {
 		logger.Error("transport setup failed", "error", err)
 		return 1
 	}
-	cpClient := client.New(cfg.CPEndpoint).WithHTTPClient(hc).WithKeyFingerprint(kp.Fingerprint)
+	if cfg.RequirePQTLS {
+		logger.Info("SB_REQUIRE_PQ_TLS=true: only TLS 1.3 with X25519MLKEM768 to the control plane")
+	}
+	cpClient := client.New(cfg.CPEndpoint).WithHTTPClient(hc).WithKeyFingerprint(kp.Fingerprint).
+		WithTransportReport(func() *client.HeartbeatTransport {
+			n := recorder.Last()
+			if n == nil {
+				return nil
+			}
+			return &client.HeartbeatTransport{TLSVersion: n.TLSVersion, KeyExchange: n.KeyExchange}
+		})
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

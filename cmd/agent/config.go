@@ -33,6 +33,7 @@ func loadConfig(args []string, stderr io.Writer) (Config, error) {
 		InsecureTransport: envBool("SB_INSECURE_TRANSPORT", false),
 		CAFile:            envOr("SB_CP_CA_FILE", ""),
 		TLSServerName:     envOr("SB_CP_TLS_SERVER_NAME", ""),
+		RequirePQTLS:      envBool("SB_REQUIRE_PQ_TLS", false),
 	}
 
 	fs := flag.NewFlagSet("secrets-bridge-agent", flag.ContinueOnError)
@@ -61,6 +62,8 @@ func loadConfig(args []string, stderr io.Writer) (Config, error) {
 		"allow plain http:// to the CP (DEV ONLY; also SB_INSECURE_TRANSPORT)")
 	fs.StringVar(&cfg.CAFile, "cp-ca-file", cfg.CAFile,
 		"path to a CA bundle to trust for the CP cert (also SB_CP_CA_FILE)")
+	fs.BoolVar(&cfg.RequirePQTLS, "require-pq-tls", cfg.RequirePQTLS,
+		"require TLS 1.3 with the X25519MLKEM768 post-quantum key exchange to the CP (also SB_REQUIRE_PQ_TLS)")
 	fs.StringVar(&cfg.TLSServerName, "cp-tls-server-name", cfg.TLSServerName,
 		"override TLS SNI / cert verification hostname (also SB_CP_TLS_SERVER_NAME)")
 	if err := fs.Parse(args); err != nil {

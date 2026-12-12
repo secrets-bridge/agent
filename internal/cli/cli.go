@@ -53,6 +53,7 @@ type common struct {
 	caFile        string
 	tlsServerName string
 	insecure      bool
+	requirePQ     bool
 	output        string
 	allowTTY      bool
 	format        string
@@ -67,6 +68,7 @@ func (c *common) register(fs *flag.FlagSet) {
 	fs.StringVar(&c.caFile, "cp-ca-file", os.Getenv("SB_CP_CA_FILE"), "PEM CA bundle to trust for the control plane certificate (also SB_CP_CA_FILE)")
 	fs.StringVar(&c.tlsServerName, "cp-tls-server-name", os.Getenv("SB_CP_TLS_SERVER_NAME"), "override the TLS server name used to verify the control plane (also SB_CP_TLS_SERVER_NAME)")
 	fs.BoolVar(&c.insecure, "insecure-transport", envTrue("SB_INSECURE_TRANSPORT"), "allow plain http:// to the control plane (dev only; also SB_INSECURE_TRANSPORT)")
+	fs.BoolVar(&c.requirePQ, "require-pq-tls", envTrue("SB_REQUIRE_PQ_TLS"), "require TLS 1.3 with the X25519MLKEM768 post-quantum key exchange to the control plane (also SB_REQUIRE_PQ_TLS)")
 	fs.StringVar(&c.output, "output", "", `where to write the bundle: a new file (created 0600, never overwritten) or "-" for stdout (required)`)
 	fs.BoolVar(&c.allowTTY, "allow-tty", false, `with --output -, write the bundle even when stdout is a terminal (it then stays in scrollback)`)
 	fs.StringVar(&c.format, "format", formatJSON, "bundle format: json, env or k8s-secret (apply k8s-secret with kubectl apply --server-side)")
@@ -99,6 +101,7 @@ func (c *common) client() (*client.Client, error) {
 		InsecureTransport: c.insecure,
 		CAFile:            c.caFile,
 		TLSServerName:     c.tlsServerName,
+		RequirePQ:         c.requirePQ,
 	})
 	if err != nil {
 		return nil, err
