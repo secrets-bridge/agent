@@ -31,9 +31,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
+	"strings"
 
 	"github.com/secrets-bridge/core/providers"
 	"github.com/secrets-bridge/core/providers/awssecretsmanager"
+	"github.com/secrets-bridge/core/providers/gcpsecretmanager"
+	"github.com/secrets-bridge/core/providers/kubernetessecret"
 	"github.com/secrets-bridge/core/providers/vault"
 )
 
@@ -297,7 +301,7 @@ func mergeAWSConfig(payload map[string]any) (providers.Config, error) {
 		case isKey(awsSteeringKeys, k):
 			return nil, fmt.Errorf("aws-sm: connection-steering key %q MUST NOT be passed via job payload (pinned from agent env)", k)
 		case k == awssecretsmanager.ConfigTagFilter:
-			pf, err := payloadTagFilter(v)
+			pf, err := payloadStringMap("aws-sm", "tag", v)
 			if err != nil {
 				return nil, err
 			}
@@ -307,7 +311,7 @@ func mergeAWSConfig(payload map[string]any) (providers.Config, error) {
 		}
 	}
 
-	merged, err := mergeTagFilters(envFilter, payloadFilter)
+	merged, err := mergeNarrowingFilters("aws-sm", EnvAWSTagFilter, "tag", envFilter, payloadFilter)
 	if err != nil {
 		return nil, err
 	}
@@ -324,7 +328,10 @@ func mergeAWSConfig(payload map[string]any) (providers.Config, error) {
 // payloadTagFilter reads a job payload's tagFilter: a JSON object of
 // string tag values. Anything else fails the job rather than being
 // silently ignored.
-func payloadTagFilter(v any) (map[string]string, error) {
+// payloadStringMap coerces a payload-supplied filter map. `unit` names
+// what the map keys are (a "tag" on aws-sm, a "label" on gcp-sm) so the
+// error text matches the provider the operator is configuring.
+func payloadStringMap(kind, unit string, v any) (map[string]string, error) {
 	switch m := v.(type) {
 	case map[string]string:
 		return m, nil
@@ -333,13 +340,13 @@ func payloadTagFilter(v any) (map[string]string, error) {
 		for k, raw := range m {
 			s, ok := raw.(string)
 			if !ok {
-				return nil, fmt.Errorf("aws-sm: payload tagFilter value for tag %q must be a string", k)
+				return nil, fmt.Errorf("%s: payload %sFilter value for %s %q must be a string", kind, unit, unit, k)
 			}
 			out[k] = s
 		}
 		return out, nil
 	default:
-		return nil, errors.New("aws-sm: payload tagFilter must be a JSON object of {tag: value} pairs")
+		return nil, fmt.Errorf("%s: payload %sFilter must be a JSON object of {%s: value} pairs", kind, unit, unit)
 	}
 }
 
@@ -348,14 +355,18 @@ func payloadTagFilter(v any) (map[string]string, error) {
 // tag survives, an empty payload map clears nothing, and a payload that
 // names an env tag with a different value fails the job instead of
 // quietly replacing the operator's boundary.
-func mergeTagFilters(env, payload map[string]string) (map[string]string, error) {
+// mergeNarrowingFilters ANDs a payload-supplied filter into the agent's
+// own pinned one. The payload may add a constraint; it may never drop
+// or change one, so a job can narrow what the agent reaches and never
+// widen it (AGT-N-01).
+func mergeNarrowingFilters(kind, envVar, unit string, env, payload map[string]string) (map[string]string, error) {
 	out := make(map[string]string, len(env)+len(payload))
 	for k, v := range env {
 		out[k] = v
 	}
 	for k, v := range payload {
 		if ev, ok := env[k]; ok && ev != v {
-			return nil, fmt.Errorf("aws-sm: payload tagFilter conflicts with %s on tag %q; a job can narrow the agent's tag filter, not change it", EnvAWSTagFilter, k)
+			return nil, fmt.Errorf("%s: payload %sFilter conflicts with %s on %s %q; a job can narrow the agent's %s filter, not change it", kind, unit, envVar, unit, k, unit)
 		}
 		out[k] = v
 	}
@@ -370,6 +381,8 @@ func ResolverByType(ctx context.Context) ProviderResolver {
 	resolvers := map[string]ProviderResolver{
 		vault.Kind:             VaultResolver(ctx),
 		awssecretsmanager.Kind: AWSSecretsManagerResolver(ctx),
+		gcpsecretmanager.Kind:  GCPSecretManagerResolver(ctx),
+		kubernetessecret.Kind:  KubernetesSecretResolver(ctx),
 	}
 	return func(providerType string, config map[string]any) (providers.Provider, error) {
 		if r, ok := resolvers[providerType]; ok {
@@ -377,4 +390,224 @@ func ResolverByType(ctx context.Context) ProviderResolver {
 		}
 		return NotConfiguredResolver(providerType, config)
 	}
+}
+
+// Env vars the GCP Secret Manager resolver consults for connection
+// identity. As with Vault and aws-sm these are the ONLY source for
+// connection-steering material — the job payload can never override
+// them. Credentials come from Application Default Credentials (workload
+// identity on GKE, the metadata server on GCE, GOOGLE_APPLICATION_CREDENTIALS
+// in dev); the agent defines no credential env var of its own.
+//
+// SB_GCP_ENDPOINT matters most here. Application Default Credentials
+// mint a cloud-platform-scoped bearer token and the transport attaches
+// it to every call whatever the host, so a payload-supplied endpoint
+// would redirect the agent's Google credential to a host the requester
+// chose, where it is replayable against the real API. It is pinned here
+// and refused in the payload (core#41).
+const (
+	EnvGCPProject          = "SB_GCP_PROJECT"
+	EnvGCPLocation         = "SB_GCP_LOCATION"
+	EnvGCPEndpoint         = "SB_GCP_ENDPOINT"
+	EnvGCPReplication      = "SB_GCP_REPLICATION"
+	EnvGCPReplicaLocations = "SB_GCP_REPLICA_LOCATIONS"
+	EnvGCPLabelAllowlist   = "SB_GCP_LABEL_ALLOWLIST"
+	EnvGCPAnnotations      = "SB_GCP_ANNOTATIONS"
+	EnvGCPLabelFilter      = "SB_GCP_LABEL_FILTER"
+)
+
+// gcpCredentialKeys are credential literals. The underlying connector
+// takes none of them — it reads Application Default Credentials — but
+// refusing the likely names now closes the door before a future core
+// change opens it.
+var gcpCredentialKeys = map[string]struct{}{
+	"credentials":           {},
+	"credentialsFile":       {},
+	"credentialsJSON":       {},
+	"credentialsJson":       {},
+	"serviceAccountKey":     {},
+	"serviceAccountKeyFile": {},
+	"token":                 {},
+	"accessToken":           {},
+	"apiKey":                {},
+}
+
+// gcpSteeringKeys name where the agent connects or widen what it can
+// see. `endpoint` and `location` choose the host; `project` chooses the
+// tenant; `labelAllowlist` and `annotations` both change which labels
+// ListMetadata matches its boundary filter against, so either can widen
+// a label-scoped boundary (core#39, core#40).
+var gcpSteeringKeys = map[string]struct{}{
+	gcpsecretmanager.ConfigProject:          {},
+	gcpsecretmanager.ConfigLocation:         {},
+	gcpsecretmanager.ConfigEndpoint:         {},
+	gcpsecretmanager.ConfigReplication:      {},
+	gcpsecretmanager.ConfigReplicaLocations: {},
+	gcpsecretmanager.ConfigLabelAllowlist:   {},
+	gcpsecretmanager.ConfigAnnotations:      {},
+}
+
+// GCPSecretManagerResolver builds a GCP Secret Manager provider from
+// agent env plus the narrow slice of the job payload that may only
+// narrow what the agent reaches.
+func GCPSecretManagerResolver(ctx context.Context) ProviderResolver {
+	return func(providerType string, config map[string]any) (providers.Provider, error) {
+		if providerType != gcpsecretmanager.Kind {
+			return nil, fmt.Errorf("gcp-sm resolver received providerType=%q", providerType)
+		}
+		merged, err := mergeGCPConfig(config)
+		if err != nil {
+			return nil, err
+		}
+		return gcpsecretmanager.New(ctx, merged)
+	}
+}
+
+func mergeGCPConfig(payload map[string]any) (providers.Config, error) {
+	out := providers.Config{}
+
+	setIfEnv := func(key, env string) {
+		if v := os.Getenv(env); v != "" {
+			out[key] = v
+		}
+	}
+	setIfEnv(gcpsecretmanager.ConfigProject, EnvGCPProject)
+	setIfEnv(gcpsecretmanager.ConfigLocation, EnvGCPLocation)
+	setIfEnv(gcpsecretmanager.ConfigEndpoint, EnvGCPEndpoint)
+	setIfEnv(gcpsecretmanager.ConfigReplication, EnvGCPReplication)
+	setIfEnv(gcpsecretmanager.ConfigAnnotations, EnvGCPAnnotations)
+
+	if locs := splitList(os.Getenv(EnvGCPReplicaLocations)); len(locs) > 0 {
+		out[gcpsecretmanager.ConfigReplicaLocations] = locs
+	}
+	if allow := splitList(os.Getenv(EnvGCPLabelAllowlist)); len(allow) > 0 {
+		out[gcpsecretmanager.ConfigLabelAllowlist] = allow
+	}
+
+	var envFilter map[string]string
+	if raw := os.Getenv(EnvGCPLabelFilter); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &envFilter); err != nil {
+			return nil, fmt.Errorf("gcp-sm: %s must be a JSON object of {label: value} pairs: %w", EnvGCPLabelFilter, err)
+		}
+	}
+
+	var payloadFilter map[string]string
+	for k, v := range payload {
+		switch {
+		case isKey(gcpCredentialKeys, k):
+			return nil, fmt.Errorf("gcp-sm: %q MUST NOT be passed via job payload (use Application Default Credentials)", k)
+		case isKey(gcpSteeringKeys, k):
+			return nil, fmt.Errorf("gcp-sm: connection-steering key %q MUST NOT be passed via job payload (pinned from agent env)", k)
+		case k == gcpsecretmanager.ConfigLabelFilter:
+			pf, err := payloadStringMap("gcp-sm", "label", v)
+			if err != nil {
+				return nil, err
+			}
+			payloadFilter = pf
+		default:
+			return nil, fmt.Errorf("gcp-sm: key %q is not accepted in the job payload", k)
+		}
+	}
+
+	merged, err := mergeNarrowingFilters("gcp-sm", EnvGCPLabelFilter, "label", envFilter, payloadFilter)
+	if err != nil {
+		return nil, err
+	}
+	if len(merged) > 0 {
+		out[gcpsecretmanager.ConfigLabelFilter] = merged
+	}
+
+	// core treats an empty project as "a SecretRef.Scope may supply it
+	// per call". The agent does not: the project is part of where it
+	// connects, so it is pinned here the way aws-sm pins its region.
+	if !hasKey(out, gcpsecretmanager.ConfigProject) {
+		return nil, errors.New("gcp-sm: project not configured — set SB_GCP_PROJECT")
+	}
+	return out, nil
+}
+
+// Env vars the Kubernetes Secret resolver consults. There is no address
+// among them: the connector authenticates in-cluster only, from the
+// projected ServiceAccount token, and refuses every key that could name
+// another API server or carry a credential to it (ErrCredentialInConfig).
+//
+// Lists are comma-separated rather than JSON so `helm --set` can carry
+// them without escaping.
+const (
+	EnvKubernetesNamespace           = "SB_KUBERNETES_NAMESPACE"
+	EnvKubernetesNamespaceAllowlist  = "SB_KUBERNETES_NAMESPACE_ALLOWLIST"
+	EnvKubernetesValueKey            = "SB_KUBERNETES_VALUE_KEY"
+	EnvKubernetesFieldManager        = "SB_KUBERNETES_FIELD_MANAGER"
+	EnvKubernetesAnnotationAllowlist = "SB_KUBERNETES_ANNOTATION_ALLOWLIST"
+	EnvKubernetesTimeoutSeconds      = "SB_KUBERNETES_TIMEOUT_SECONDS"
+)
+
+// KubernetesSecretResolver builds a Kubernetes Secret provider from
+// agent env alone.
+//
+// Unlike Vault, aws-sm and gcp-sm this resolver accepts NOTHING from
+// the job payload. The connector has no narrowing key to offer: a ref's
+// Scope already carries the namespace, and the connector checks it
+// against namespaceAllowlist on every call. Every remaining key would
+// only widen reach — `namespaceAllowlist` itself, and
+// `serviceAccountDir`, which is a test-only override that would turn
+// the agent into the AGT-01 arbitrary-file-read primitive by pointing
+// its token and CA load at a path the requester chose.
+func KubernetesSecretResolver(ctx context.Context) ProviderResolver {
+	return func(providerType string, config map[string]any) (providers.Provider, error) {
+		if providerType != kubernetessecret.Kind {
+			return nil, fmt.Errorf("kubernetes resolver received providerType=%q", providerType)
+		}
+		merged, err := mergeKubernetesConfig(config)
+		if err != nil {
+			return nil, err
+		}
+		return kubernetessecret.New(ctx, merged)
+	}
+}
+
+func mergeKubernetesConfig(payload map[string]any) (providers.Config, error) {
+	for k := range payload {
+		return nil, fmt.Errorf("kubernetes: key %q is not accepted in the job payload; this provider is configured from agent env only", k)
+	}
+
+	out := providers.Config{}
+	setIfEnv := func(key, env string) {
+		if v := os.Getenv(env); v != "" {
+			out[key] = v
+		}
+	}
+	setIfEnv(kubernetessecret.ConfigNamespace, EnvKubernetesNamespace)
+	setIfEnv(kubernetessecret.ConfigValueKey, EnvKubernetesValueKey)
+	setIfEnv(kubernetessecret.ConfigFieldManager, EnvKubernetesFieldManager)
+
+	if ns := splitList(os.Getenv(EnvKubernetesNamespaceAllowlist)); len(ns) > 0 {
+		out[kubernetessecret.ConfigNamespaceAllowlist] = ns
+	}
+	if ann := splitList(os.Getenv(EnvKubernetesAnnotationAllowlist)); len(ann) > 0 {
+		out[kubernetessecret.ConfigAnnotationAllowlist] = ann
+	}
+	if raw := os.Getenv(EnvKubernetesTimeoutSeconds); raw != "" {
+		secs, err := strconv.Atoi(strings.TrimSpace(raw))
+		if err != nil || secs <= 0 {
+			return nil, fmt.Errorf("kubernetes: %s must be a positive whole number of seconds, got %q", EnvKubernetesTimeoutSeconds, raw)
+		}
+		out[kubernetessecret.ConfigTimeoutSeconds] = secs
+	}
+	return out, nil
+}
+
+// splitList parses a comma-separated env var, dropping empty entries so
+// a trailing comma is not an error.
+func splitList(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []string
+	for _, p := range strings.Split(raw, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }
