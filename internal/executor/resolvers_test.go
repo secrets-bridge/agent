@@ -250,7 +250,10 @@ func TestResolverByType_KnownProviderRoutesToVault(t *testing.T) {
 
 func TestResolverByType_UnknownProviderFallsBack(t *testing.T) {
 	r := executor.ResolverByType(context.Background())
-	_, err := r("azure-kv", nil)
+	// Deliberately a string no provider will ever use. "azure-kv" used
+	// to stand in here, which would have gone quietly wrong the day the
+	// Azure connector is wired.
+	_, err := r("not-a-real-provider", nil)
 	// Falls through to NotConfiguredResolver which has a distinctive
 	// error message — verify we ended up there.
 	if err == nil || !strings.Contains(err.Error(), "no provider resolver configured") {

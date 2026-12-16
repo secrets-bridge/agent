@@ -35,7 +35,7 @@ CI also runs `no-db-or-redis`, which fails the build if `go.sum` contains any da
 
 ## Configuration
 
-`SB_CP_ENDPOINT`, `SB_CP_CA_FILE`, `SB_CP_TLS_SERVER_NAME`, `SB_INSECURE_TRANSPORT`, `SB_AGENT_CREDENTIALS_DIR`, `SB_CLUSTER_NAME`, `SB_AWS_*` or `SB_VAULT_*`, `SB_CLAIM_INTERVAL`, `SB_CLAIM_CONCURRENCY`, `SB_HEARTBEAT_INTERVAL`, `SB_LOCAL_ADDR`. Credentials are files only; there are no credential env vars.
+`SB_CP_ENDPOINT`, `SB_CP_CA_FILE`, `SB_CP_TLS_SERVER_NAME`, `SB_INSECURE_TRANSPORT`, `SB_AGENT_CREDENTIALS_DIR`, `SB_CLUSTER_NAME`, `SB_AWS_*`, `SB_VAULT_*`, `SB_GCP_*`, `SB_AZURE_*` or `SB_KUBERNETES_*`, `SB_CLAIM_INTERVAL`, `SB_CLAIM_CONCURRENCY`, `SB_HEARTBEAT_INTERVAL`, `SB_LOCAL_ADDR`. Credentials are files only; there are no credential env vars.
 
 ## Rules for this repo
 

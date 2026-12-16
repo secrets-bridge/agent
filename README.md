@@ -169,7 +169,33 @@ The Secret can come from `kubectl` as above, or from External Secrets Operator r
 | `SB_SHUTDOWN_GRACE` | `--shutdown-grace` | `15s` | |
 | `LOG_LEVEL` | | `info` | `debug`, `info`, `warn`, `error` |
 
-Provider settings: `SB_AWS_REGION`, `SB_AWS_ENDPOINT`, `SB_AWS_ROLE_ARN`, `SB_AWS_TAG_FILTER` for AWS Secrets Manager; `SB_VAULT_ADDR`, `SB_VAULT_NAMESPACE`, `SB_VAULT_TOKEN`, `SB_VAULT_KUBERNETES_ROLE`, `SB_VAULT_KUBERNETES_MOUNT_PATH`, `SB_VAULT_KV_MOUNT`, `SB_VAULT_KV_PREFIX` for Vault. Provider credentials come from the platform (IRSA, instance role, Vault Kubernetes auth), never from a job.
+Provider settings, by provider:
+
+| Provider | Env vars |
+|---|---|
+| `aws-sm` | `SB_AWS_REGION` (required), `SB_AWS_ENDPOINT`, `SB_AWS_ROLE_ARN`, `SB_AWS_TAG_FILTER` |
+| `vault` | `SB_VAULT_ADDR` (required), `SB_VAULT_NAMESPACE`, `SB_VAULT_TOKEN`, `SB_VAULT_KUBERNETES_ROLE`, `SB_VAULT_KUBERNETES_MOUNT_PATH`, `SB_VAULT_KV_MOUNT`, `SB_VAULT_KV_PREFIX` |
+| `gcp-sm` | `SB_GCP_PROJECT` (required), `SB_GCP_LOCATION`, `SB_GCP_ENDPOINT`, `SB_GCP_REPLICATION`, `SB_GCP_REPLICA_LOCATIONS`, `SB_GCP_LABEL_ALLOWLIST`, `SB_GCP_ANNOTATIONS`, `SB_GCP_LABEL_FILTER` |
+| `kubernetes` | `SB_KUBERNETES_NAMESPACE` or `SB_KUBERNETES_NAMESPACE_ALLOWLIST` (one is required), `SB_KUBERNETES_VALUE_KEY`, `SB_KUBERNETES_FIELD_MANAGER`, `SB_KUBERNETES_ANNOTATION_ALLOWLIST`, `SB_KUBERNETES_TIMEOUT_SECONDS` |
+| `azure-kv` | `SB_AZURE_VAULT_URL` (required), `SB_AZURE_AUTH_METHOD`, `SB_AZURE_CLIENT_ID`, `SB_AZURE_TENANT_ID`, `SB_AZURE_LABEL_ALLOWLIST`, `SB_AZURE_INCLUDE_MANAGED`, `SB_AZURE_ALLOW_BINARY`, `SB_AZURE_TAG_FILTER` |
+
+`SB_AWS_TAG_FILTER`, `SB_GCP_LABEL_FILTER` and `SB_AZURE_TAG_FILTER` are
+JSON objects. The other list-valued vars are comma-separated, so
+`helm --set` can carry them without escaping.
+
+There is no `SB_AZURE_TOKEN_FILE_PATH`. On AKS the workload-identity
+webhook sets `AZURE_FEDERATED_TOKEN_FILE` and the SDK reads it, and the
+path has changed before, so the agent does not add a second way to set
+it.
+
+Provider credentials come from the platform (IRSA, instance role, Vault
+Kubernetes auth, GKE workload identity, Azure workload or managed
+identity, the pod ServiceAccount), never from a job. A job payload may
+narrow what the agent reaches, through `tagFilter` on `aws-sm` and
+`azure-kv` and `labelFilter` on `gcp-sm`; it may never widen it. The `kubernetes` provider accepts nothing from a payload at
+all, because it has no narrowing key to offer: a ref's scope already
+carries the namespace and the connector checks it against
+`SB_KUBERNETES_NAMESPACE_ALLOWLIST` on every call.
 
 The heartbeat reports the job types the agent runs (`discover`, `patch`, `read`) as `capabilities`.
 
