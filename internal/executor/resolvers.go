@@ -36,6 +36,7 @@ import (
 
 	"github.com/secrets-bridge/core/providers"
 	"github.com/secrets-bridge/core/providers/awssecretsmanager"
+	"github.com/secrets-bridge/core/providers/azurekeyvault"
 	"github.com/secrets-bridge/core/providers/gcpsecretmanager"
 	"github.com/secrets-bridge/core/providers/kubernetessecret"
 	"github.com/secrets-bridge/core/providers/vault"
@@ -383,6 +384,7 @@ func ResolverByType(ctx context.Context) ProviderResolver {
 		awssecretsmanager.Kind: AWSSecretsManagerResolver(ctx),
 		gcpsecretmanager.Kind:  GCPSecretManagerResolver(ctx),
 		kubernetessecret.Kind:  KubernetesSecretResolver(ctx),
+		azurekeyvault.Kind:     AzureKeyVaultResolver(ctx),
 	}
 	return func(providerType string, config map[string]any) (providers.Provider, error) {
 		if r, ok := resolvers[providerType]; ok {
@@ -610,4 +612,131 @@ func splitList(raw string) []string {
 		}
 	}
 	return out
+}
+
+// Env vars the Azure Key Vault resolver consults for connection
+// identity. Credentials come from workload identity, a managed identity
+// or the Azure environment variables the SDK already reads; the agent
+// defines no credential env var of its own.
+//
+// SB_AZURE_TOKEN_FILE_PATH deliberately does not exist. The connector
+// takes a tokenFilePath, but on AKS the workload-identity webhook sets
+// AZURE_FEDERATED_TOKEN_FILE itself and the SDK reads it, and the path
+// has changed before. Exposing it here would add an operator-set file
+// path for no benefit, next to a credential load that reads it.
+const (
+	EnvAzureVaultURL       = "SB_AZURE_VAULT_URL"
+	EnvAzureAuthMethod     = "SB_AZURE_AUTH_METHOD"
+	EnvAzureClientID       = "SB_AZURE_CLIENT_ID"
+	EnvAzureTenantID       = "SB_AZURE_TENANT_ID"
+	EnvAzureLabelAllowlist = "SB_AZURE_LABEL_ALLOWLIST"
+	EnvAzureIncludeManaged = "SB_AZURE_INCLUDE_MANAGED"
+	EnvAzureAllowBinary    = "SB_AZURE_ALLOW_BINARY"
+	EnvAzureTagFilter      = "SB_AZURE_TAG_FILTER"
+)
+
+// azureCredentialKeys mirrors the connector's own refusal list. core
+// refuses these because the SDK should not take a credential through
+// config at all; the agent refuses them because they would arrive from
+// a requester.
+var azureCredentialKeys = map[string]struct{}{
+	"clientSecret":              {},
+	"client_secret":             {},
+	"clientCertificate":         {},
+	"clientCertificatePath":     {},
+	"clientCertificatePassword": {},
+	"certificatePassword":       {},
+	"accessToken":               {},
+	"token":                     {},
+	"password":                  {},
+	"credentials":               {},
+}
+
+// azureSteeringKeys name the vault, the identity used to reach it, or
+// what the agent is willing to expose. vaultURL is the whole scope
+// boundary: one client is pinned to one vault, so a payload that could
+// set it would move the agent to another tenant's vault outright.
+var azureSteeringKeys = map[string]struct{}{
+	azurekeyvault.ConfigVaultURL:       {},
+	azurekeyvault.ConfigAuthMethod:     {},
+	azurekeyvault.ConfigClientID:       {},
+	azurekeyvault.ConfigTenantID:       {},
+	azurekeyvault.ConfigTokenFilePath:  {},
+	azurekeyvault.ConfigLabelAllowlist: {},
+	azurekeyvault.ConfigIncludeManaged: {},
+	azurekeyvault.ConfigAllowBinary:    {},
+}
+
+// AzureKeyVaultResolver builds an Azure Key Vault provider from agent
+// env plus the narrow slice of the job payload that may only narrow
+// what the agent reaches.
+func AzureKeyVaultResolver(ctx context.Context) ProviderResolver {
+	return func(providerType string, config map[string]any) (providers.Provider, error) {
+		if providerType != azurekeyvault.Kind {
+			return nil, fmt.Errorf("azure-kv resolver received providerType=%q", providerType)
+		}
+		merged, err := mergeAzureConfig(config)
+		if err != nil {
+			return nil, err
+		}
+		return azurekeyvault.New(ctx, merged)
+	}
+}
+
+func mergeAzureConfig(payload map[string]any) (providers.Config, error) {
+	out := providers.Config{}
+
+	setIfEnv := func(key, env string) {
+		if v := os.Getenv(env); v != "" {
+			out[key] = v
+		}
+	}
+	setIfEnv(azurekeyvault.ConfigVaultURL, EnvAzureVaultURL)
+	setIfEnv(azurekeyvault.ConfigAuthMethod, EnvAzureAuthMethod)
+	setIfEnv(azurekeyvault.ConfigClientID, EnvAzureClientID)
+	setIfEnv(azurekeyvault.ConfigTenantID, EnvAzureTenantID)
+	setIfEnv(azurekeyvault.ConfigIncludeManaged, EnvAzureIncludeManaged)
+	setIfEnv(azurekeyvault.ConfigAllowBinary, EnvAzureAllowBinary)
+
+	if allow := splitList(os.Getenv(EnvAzureLabelAllowlist)); len(allow) > 0 {
+		out[azurekeyvault.ConfigLabelAllowlist] = allow
+	}
+
+	var envFilter map[string]string
+	if raw := os.Getenv(EnvAzureTagFilter); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &envFilter); err != nil {
+			return nil, fmt.Errorf("azure-kv: %s must be a JSON object of {tag: value} pairs: %w", EnvAzureTagFilter, err)
+		}
+	}
+
+	var payloadFilter map[string]string
+	for k, v := range payload {
+		switch {
+		case isKey(azureCredentialKeys, k):
+			return nil, fmt.Errorf("azure-kv: %q MUST NOT be passed via job payload (use workload or managed identity)", k)
+		case isKey(azureSteeringKeys, k):
+			return nil, fmt.Errorf("azure-kv: connection-steering key %q MUST NOT be passed via job payload (pinned from agent env)", k)
+		case k == azurekeyvault.ConfigTagFilter:
+			pf, err := payloadStringMap("azure-kv", "tag", v)
+			if err != nil {
+				return nil, err
+			}
+			payloadFilter = pf
+		default:
+			return nil, fmt.Errorf("azure-kv: key %q is not accepted in the job payload", k)
+		}
+	}
+
+	merged, err := mergeNarrowingFilters("azure-kv", EnvAzureTagFilter, "tag", envFilter, payloadFilter)
+	if err != nil {
+		return nil, err
+	}
+	if len(merged) > 0 {
+		out[azurekeyvault.ConfigTagFilter] = merged
+	}
+
+	if !hasKey(out, azurekeyvault.ConfigVaultURL) {
+		return nil, errors.New("azure-kv: vault URL not configured — set SB_AZURE_VAULT_URL")
+	}
+	return out, nil
 }

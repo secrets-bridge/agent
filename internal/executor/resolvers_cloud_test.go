@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/secrets-bridge/agent/internal/executor"
+	"github.com/secrets-bridge/core/providers/azurekeyvault"
 	"github.com/secrets-bridge/core/providers/gcpsecretmanager"
 	"github.com/secrets-bridge/core/providers/kubernetessecret"
 )
@@ -331,5 +332,159 @@ func TestResolverByType_KubernetesRoutes(t *testing.T) {
 	// Routed to the kubernetes resolver, not the not-configured fallback.
 	if err == nil || !strings.Contains(err.Error(), pastEveryConfigGate) {
 		t.Fatalf("got %v want the kubernetes resolver to have handled it", err)
+	}
+}
+
+// --- azure-kv ----------------------------------------------------------
+
+// azureVault puts a valid vault URL and an auth method that builds its
+// credential lazily in the environment. workload-identity, the
+// connector's default, wants a client ID from the AKS webhook and fails
+// to construct without one, so it is no use as a happy path here.
+func azureVault(t *testing.T) {
+	t.Helper()
+	t.Setenv(executor.EnvAzureVaultURL, "https://example-vault.vault.azure.net/")
+	t.Setenv(executor.EnvAzureAuthMethod, "managed-identity")
+}
+
+func TestAzureResolver_WrongType(t *testing.T) {
+	_, err := executor.AzureKeyVaultResolver(t.Context())("vault", nil)
+	if err == nil || !strings.Contains(err.Error(), "providerType=") {
+		t.Fatalf("got %v want providerType mismatch error", err)
+	}
+}
+
+func TestAzureResolver_VaultURLFromEnv(t *testing.T) {
+	azureVault(t)
+	if _, err := executor.AzureKeyVaultResolver(t.Context())(azurekeyvault.Kind, nil); err != nil {
+		t.Fatalf("AzureResolver: %v", err)
+	}
+}
+
+func TestAzureResolver_MissingVaultURL(t *testing.T) {
+	_, err := executor.AzureKeyVaultResolver(t.Context())(azurekeyvault.Kind, nil)
+	if err == nil || !strings.Contains(err.Error(), "vault URL not configured") {
+		t.Fatalf("got %v want vault-URL-required error", err)
+	}
+}
+
+func TestAzureResolver_CredentialsInPayloadRefused(t *testing.T) {
+	azureVault(t)
+	r := executor.AzureKeyVaultResolver(t.Context())
+	// Mirrors the connector's own refusedConfigKeys. core refuses them
+	// because the SDK should not take a credential through config;
+	// the agent refuses them because they came from a requester.
+	for _, k := range []string{
+		"clientSecret", "client_secret", "clientCertificate",
+		"clientCertificatePath", "clientCertificatePassword",
+		"certificatePassword", "accessToken", "token", "password", "credentials",
+	} {
+		t.Run(k, func(t *testing.T) {
+			_, err := r(azurekeyvault.Kind, map[string]any{k: "leak-attempt"})
+			if err == nil || !strings.Contains(err.Error(), "MUST NOT be passed via job payload") {
+				t.Fatalf("payload key %q: got %v want refusal", k, err)
+			}
+		})
+	}
+}
+
+// vaultURL is the whole scope boundary: one client is pinned to one
+// vault, so a payload that could set it would move the agent to another
+// tenant's vault outright.
+func TestAzureResolver_SteeringKeysInPayloadRefused(t *testing.T) {
+	azureVault(t)
+	r := executor.AzureKeyVaultResolver(t.Context())
+	for _, k := range []string{
+		azurekeyvault.ConfigVaultURL,
+		azurekeyvault.ConfigAuthMethod,
+		azurekeyvault.ConfigClientID,
+		azurekeyvault.ConfigTenantID,
+		azurekeyvault.ConfigTokenFilePath,
+		azurekeyvault.ConfigLabelAllowlist,
+		azurekeyvault.ConfigIncludeManaged,
+		azurekeyvault.ConfigAllowBinary,
+	} {
+		t.Run(k, func(t *testing.T) {
+			_, err := r(azurekeyvault.Kind, map[string]any{k: "attacker-chosen"})
+			if err == nil || !strings.Contains(err.Error(), "connection-steering key") {
+				t.Fatalf("payload key %q: got %v want refusal", k, err)
+			}
+		})
+	}
+}
+
+func TestAzureResolver_UnknownPayloadKeyRefused(t *testing.T) {
+	azureVault(t)
+	_, err := executor.AzureKeyVaultResolver(t.Context())(azurekeyvault.Kind,
+		map[string]any{"somethingNew": "x"})
+	if err == nil || !strings.Contains(err.Error(), "is not accepted in the job payload") {
+		t.Fatalf("got %v want unknown-key refusal", err)
+	}
+}
+
+func TestAzureResolver_PayloadTagFilterNarrows(t *testing.T) {
+	azureVault(t)
+	t.Setenv(executor.EnvAzureTagFilter, `{"tenant":"team-alpha"}`)
+	_, err := executor.AzureKeyVaultResolver(t.Context())(azurekeyvault.Kind,
+		map[string]any{azurekeyvault.ConfigTagFilter: map[string]any{"app": "billing"}})
+	if err != nil {
+		t.Fatalf("narrowing filter should be accepted: %v", err)
+	}
+}
+
+func TestAzureResolver_PayloadTagFilterCannotWiden(t *testing.T) {
+	azureVault(t)
+	t.Setenv(executor.EnvAzureTagFilter, `{"tenant":"team-alpha"}`)
+	_, err := executor.AzureKeyVaultResolver(t.Context())(azurekeyvault.Kind,
+		map[string]any{azurekeyvault.ConfigTagFilter: map[string]any{"tenant": "team-beta"}})
+	if err == nil || !strings.Contains(err.Error(), "can narrow the agent's tag filter, not change it") {
+		t.Fatalf("got %v want conflict refusal", err)
+	}
+}
+
+func TestAzureResolver_MalformedEnvTagFilterIsLoud(t *testing.T) {
+	azureVault(t)
+	t.Setenv(executor.EnvAzureTagFilter, "tenant=team-alpha")
+	_, err := executor.AzureKeyVaultResolver(t.Context())(azurekeyvault.Kind, nil)
+	if err == nil || !strings.Contains(err.Error(), "must be a JSON object") {
+		t.Fatalf("got %v want malformed-filter error", err)
+	}
+}
+
+// The connector validates the vault URL and names the config key, which
+// proves SB_AZURE_VAULT_URL reaches its parser.
+func TestAzureResolver_EnvReachesCore(t *testing.T) {
+	cases := []struct {
+		name, env, val, want string
+	}{
+		{"plain http refused", executor.EnvAzureVaultURL, "http://example-vault.vault.azure.net/", "config.vaultURL must be an https:// URL"},
+		{"unknown auth method", executor.EnvAzureAuthMethod, "sudo", "authMethod"},
+		{"non-bool includeManaged", executor.EnvAzureIncludeManaged, "yes-please", "must be a bool"},
+		{"non-bool allowBinary", executor.EnvAzureAllowBinary, "sometimes", "must be a bool"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			azureVault(t)
+			t.Setenv(c.env, c.val)
+			_, err := executor.AzureKeyVaultResolver(t.Context())(azurekeyvault.Kind, nil)
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("%s=%q: got %v want error containing %q", c.env, c.val, err, c.want)
+			}
+		})
+	}
+}
+
+func TestAzureResolver_LabelAllowlistReachesCore(t *testing.T) {
+	azureVault(t)
+	t.Setenv(executor.EnvAzureLabelAllowlist, "environment, team ,")
+	if _, err := executor.AzureKeyVaultResolver(t.Context())(azurekeyvault.Kind, nil); err != nil {
+		t.Fatalf("allowlist should parse: %v", err)
+	}
+}
+
+func TestResolverByType_AzureRoutes(t *testing.T) {
+	azureVault(t)
+	if _, err := executor.ResolverByType(t.Context())(azurekeyvault.Kind, nil); err != nil {
+		t.Fatalf("ResolverByType(azure-kv): %v", err)
 	}
 }
