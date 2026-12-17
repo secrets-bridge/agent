@@ -174,7 +174,7 @@ Provider settings, by provider:
 | Provider | Env vars |
 |---|---|
 | `aws-sm` | `SB_AWS_REGION` (required), `SB_AWS_ENDPOINT`, `SB_AWS_ROLE_ARN`, `SB_AWS_TAG_FILTER` |
-| `vault` | `SB_VAULT_ADDR` (required), `SB_VAULT_NAMESPACE`, `SB_VAULT_TOKEN`, `SB_VAULT_KUBERNETES_ROLE`, `SB_VAULT_KUBERNETES_MOUNT_PATH`, `SB_VAULT_KV_MOUNT`, `SB_VAULT_KV_PREFIX` |
+| `vault` | `SB_VAULT_ADDR` (required), `SB_VAULT_NAMESPACE`, `SB_VAULT_TOKEN`, `SB_VAULT_KUBERNETES_ROLE`, `SB_VAULT_KUBERNETES_MOUNT_PATH`, `SB_VAULT_KV_MOUNT`, `SB_VAULT_KV_PREFIX`, `SB_VAULT_LIST_PAGE_SIZE` |
 | `gcp-sm` | `SB_GCP_PROJECT` (required), `SB_GCP_LOCATION`, `SB_GCP_ENDPOINT`, `SB_GCP_REPLICATION`, `SB_GCP_REPLICA_LOCATIONS`, `SB_GCP_LABEL_ALLOWLIST`, `SB_GCP_ANNOTATIONS`, `SB_GCP_LABEL_FILTER` |
 | `kubernetes` | `SB_KUBERNETES_NAMESPACE` or `SB_KUBERNETES_NAMESPACE_ALLOWLIST` (one is required), `SB_KUBERNETES_VALUE_KEY`, `SB_KUBERNETES_FIELD_MANAGER`, `SB_KUBERNETES_ANNOTATION_ALLOWLIST`, `SB_KUBERNETES_TIMEOUT_SECONDS` |
 | `azure-kv` | `SB_AZURE_VAULT_URL` (required), `SB_AZURE_AUTH_METHOD`, `SB_AZURE_CLIENT_ID`, `SB_AZURE_TENANT_ID`, `SB_AZURE_LABEL_ALLOWLIST`, `SB_AZURE_INCLUDE_MANAGED`, `SB_AZURE_ALLOW_BINARY`, `SB_AZURE_TAG_FILTER` |
@@ -211,6 +211,27 @@ requester's. The `kubernetes` provider accepts nothing from a payload at
 all, because it has no narrowing key to offer: a ref's scope already
 carries the namespace and the connector checks it against
 `SB_KUBERNETES_NAMESPACE_ALLOWLIST` on every call.
+
+### Vault-compatible servers that paginate
+
+Real Vault returns every key of a KV v2 directory in one LIST, which is
+why the connector does not page. Some API-compatible implementations do
+page, and a client that does not follow their cursor gets a short list
+with no error: discovery would report a partial catalog as a complete
+one.
+
+`SB_VAULT_LIST_PAGE_SIZE` takes the server's page size. A directory that
+comes back at exactly that many keys is then treated as possibly
+truncated and fails, naming the directory, rather than being reported as
+complete.
+
+Leave it unset against real Vault. A directory holding exactly that many
+keys is ordinary there and must not become an error, which is why the
+guard is off by default.
+
+This is detection, not pagination: the connector still cannot follow a
+cursor, so it turns a silent wrong answer into a loud one rather than
+returning the missing keys.
 
 The heartbeat reports the job types the agent runs (`discover`, `patch`, `read`) as `capabilities`.
 
