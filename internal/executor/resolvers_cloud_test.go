@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/secrets-bridge/agent/internal/executor"
+	"github.com/secrets-bridge/core/providers/awsparameterstore"
 	"github.com/secrets-bridge/core/providers/azurekeyvault"
 	"github.com/secrets-bridge/core/providers/gcpsecretmanager"
 	"github.com/secrets-bridge/core/providers/kubernetessecret"
@@ -486,5 +487,182 @@ func TestResolverByType_AzureRoutes(t *testing.T) {
 	azureVault(t)
 	if _, err := executor.ResolverByType(t.Context())(azurekeyvault.Kind, nil); err != nil {
 		t.Fatalf("ResolverByType(azure-kv): %v", err)
+	}
+}
+
+// --- aws-ps ------------------------------------------------------------
+
+// awsPS puts a region and the path prefix in the environment. The
+// connector builds without credentials because the AWS SDK resolves them
+// lazily, so this reaches New() the way the aws-sm tests do.
+func awsPS(t *testing.T) {
+	t.Helper()
+	t.Setenv(executor.EnvAWSPSRegion, "us-east-1")
+	t.Setenv(executor.EnvAWSPSPathPrefix, "/team-alpha/uat")
+}
+
+func TestAWSPSResolver_WrongType(t *testing.T) {
+	_, err := executor.AWSParameterStoreResolver(t.Context())("aws-sm", nil)
+	if err == nil || !strings.Contains(err.Error(), "providerType=") {
+		t.Fatalf("got %v want providerType mismatch error", err)
+	}
+}
+
+func TestAWSPSResolver_EnvIsEnough(t *testing.T) {
+	awsPS(t)
+	if _, err := executor.AWSParameterStoreResolver(t.Context())(awsparameterstore.Kind, nil); err != nil {
+		t.Fatalf("AWSParameterStoreResolver: %v", err)
+	}
+}
+
+func TestAWSPSResolver_MissingRegion(t *testing.T) {
+	t.Setenv(executor.EnvAWSPSPathPrefix, "/team-alpha/uat")
+	_, err := executor.AWSParameterStoreResolver(t.Context())(awsparameterstore.Kind, nil)
+	if err == nil || !strings.Contains(err.Error(), "region not configured") {
+		t.Fatalf("got %v want region-required error", err)
+	}
+}
+
+// The error should name the env var an operator sets, not the config key
+// the connector uses.
+func TestAWSPSResolver_MissingPathPrefix(t *testing.T) {
+	t.Setenv(executor.EnvAWSPSRegion, "us-east-1")
+	_, err := executor.AWSParameterStoreResolver(t.Context())(awsparameterstore.Kind, nil)
+	if err == nil || !strings.Contains(err.Error(), executor.EnvAWSPSPathPrefix) {
+		t.Fatalf("got %v want an error naming %s", err, executor.EnvAWSPSPathPrefix)
+	}
+}
+
+func TestAWSPSResolver_CredentialsInPayloadRefused(t *testing.T) {
+	awsPS(t)
+	r := executor.AWSParameterStoreResolver(t.Context())
+	for _, k := range []string{
+		"awsAccessKeyID", "awsSecretAccessKey", "awsSessionToken",
+		"accessKeyID", "secretAccessKey", "sessionToken", "credentials",
+	} {
+		t.Run(k, func(t *testing.T) {
+			_, err := r(awsparameterstore.Kind, map[string]any{k: "leak-attempt"})
+			if err == nil || !strings.Contains(err.Error(), "MUST NOT be passed via job payload") {
+				t.Fatalf("payload key %q: got %v want refusal", k, err)
+			}
+		})
+	}
+}
+
+// pathPrefix is the enumeration boundary the connector enforces on every
+// ref, so a payload that could set it would hand a requester another
+// tenant's tree. allowPlaintext steers nothing but gives up the
+// SecureString guarantee, which is an operator's call, never a
+// requester's.
+func TestAWSPSResolver_SteeringKeysInPayloadRefused(t *testing.T) {
+	awsPS(t)
+	r := executor.AWSParameterStoreResolver(t.Context())
+	for _, k := range []string{
+		awsparameterstore.ConfigRegion,
+		awsparameterstore.ConfigRoleArn,
+		awsparameterstore.ConfigEndpoint,
+		awsparameterstore.ConfigPathPrefix,
+		awsparameterstore.ConfigRecursive,
+		awsparameterstore.ConfigTags,
+		awsparameterstore.ConfigLabelAllowlist,
+		awsparameterstore.ConfigTier,
+		awsparameterstore.ConfigKMSKeyID,
+		awsparameterstore.ConfigAllowPlaintext,
+	} {
+		t.Run(k, func(t *testing.T) {
+			_, err := r(awsparameterstore.Kind, map[string]any{k: "attacker-chosen"})
+			if err == nil || !strings.Contains(err.Error(), "connection-steering key") {
+				t.Fatalf("payload key %q: got %v want refusal", k, err)
+			}
+		})
+	}
+}
+
+func TestAWSPSResolver_UnknownPayloadKeyRefused(t *testing.T) {
+	awsPS(t)
+	_, err := executor.AWSParameterStoreResolver(t.Context())(awsparameterstore.Kind,
+		map[string]any{"somethingNew": "x"})
+	if err == nil || !strings.Contains(err.Error(), "is not accepted in the job payload") {
+		t.Fatalf("got %v want unknown-key refusal", err)
+	}
+}
+
+func TestAWSPSResolver_PayloadTagFilterNarrows(t *testing.T) {
+	awsPS(t)
+	t.Setenv(executor.EnvAWSPSTagFilter, `{"tenant":"team-alpha"}`)
+	_, err := executor.AWSParameterStoreResolver(t.Context())(awsparameterstore.Kind,
+		map[string]any{awsparameterstore.ConfigTagFilter: map[string]any{"app": "billing"}})
+	if err != nil {
+		t.Fatalf("narrowing filter should be accepted: %v", err)
+	}
+}
+
+func TestAWSPSResolver_PayloadTagFilterCannotWiden(t *testing.T) {
+	awsPS(t)
+	t.Setenv(executor.EnvAWSPSTagFilter, `{"tenant":"team-alpha"}`)
+	_, err := executor.AWSParameterStoreResolver(t.Context())(awsparameterstore.Kind,
+		map[string]any{awsparameterstore.ConfigTagFilter: map[string]any{"tenant": "team-beta"}})
+	if err == nil || !strings.Contains(err.Error(), "can narrow the agent's tag filter, not change it") {
+		t.Fatalf("got %v want conflict refusal", err)
+	}
+}
+
+func TestAWSPSResolver_MalformedEnvTagFilterIsLoud(t *testing.T) {
+	awsPS(t)
+	t.Setenv(executor.EnvAWSPSTagFilter, "tenant=team-alpha")
+	_, err := executor.AWSParameterStoreResolver(t.Context())(awsparameterstore.Kind, nil)
+	if err == nil || !strings.Contains(err.Error(), "must be a JSON object") {
+		t.Fatalf("got %v want malformed-filter error", err)
+	}
+}
+
+// The env-only knobs have to reach core's parser. core names the config
+// key and value in its error, so a bad value proves the wiring.
+func TestAWSPSResolver_EnvOnlyKnobsReachCore(t *testing.T) {
+	cases := []struct {
+		name, env, val, want string
+	}{
+		{"tier", executor.EnvAWSPSTier, "cheap", "tier must be Standard"},
+		{"recursive", executor.EnvAWSPSRecursive, "yes-please", "recursive must be a bool"},
+		{"tags", executor.EnvAWSPSTags, "sometimes", "tags must be a bool"},
+		{"allowPlaintext", executor.EnvAWSPSAllowPlaintext, "maybe", "allowPlaintext must be a bool"},
+		{"pathPrefix root", executor.EnvAWSPSPathPrefix, "/", "every parameter in the account"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			awsPS(t)
+			t.Setenv(c.env, c.val)
+			_, err := executor.AWSParameterStoreResolver(t.Context())(awsparameterstore.Kind, nil)
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("%s=%q: got %v want error containing %q", c.env, c.val, err, c.want)
+			}
+		})
+	}
+}
+
+func TestAWSPSResolver_LabelAllowlistReachesCore(t *testing.T) {
+	awsPS(t)
+	t.Setenv(executor.EnvAWSPSLabelAllowlist, "environment, team ,")
+	if _, err := executor.AWSParameterStoreResolver(t.Context())(awsparameterstore.Kind, nil); err != nil {
+		t.Fatalf("allowlist should parse: %v", err)
+	}
+}
+
+// aws-ps and aws-sm must not share connection identity: a VPC endpoint
+// for Systems Manager is not the one for Secrets Manager.
+func TestAWSPSResolver_DoesNotReadTheAWSSMEnvVars(t *testing.T) {
+	t.Setenv(executor.EnvAWSRegion, "eu-west-1")
+	t.Setenv(executor.EnvAWSEndpoint, "https://secretsmanager.example.com")
+	t.Setenv(executor.EnvAWSPSPathPrefix, "/team-alpha/uat")
+	_, err := executor.AWSParameterStoreResolver(t.Context())(awsparameterstore.Kind, nil)
+	if err == nil || !strings.Contains(err.Error(), "region not configured") {
+		t.Fatalf("got %v; aws-ps must not inherit SB_AWS_REGION", err)
+	}
+}
+
+func TestResolverByType_AWSParameterStoreRoutes(t *testing.T) {
+	awsPS(t)
+	if _, err := executor.ResolverByType(t.Context())(awsparameterstore.Kind, nil); err != nil {
+		t.Fatalf("ResolverByType(aws-ps): %v", err)
 	}
 }

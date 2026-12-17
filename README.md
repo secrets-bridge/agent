@@ -178,10 +178,21 @@ Provider settings, by provider:
 | `gcp-sm` | `SB_GCP_PROJECT` (required), `SB_GCP_LOCATION`, `SB_GCP_ENDPOINT`, `SB_GCP_REPLICATION`, `SB_GCP_REPLICA_LOCATIONS`, `SB_GCP_LABEL_ALLOWLIST`, `SB_GCP_ANNOTATIONS`, `SB_GCP_LABEL_FILTER` |
 | `kubernetes` | `SB_KUBERNETES_NAMESPACE` or `SB_KUBERNETES_NAMESPACE_ALLOWLIST` (one is required), `SB_KUBERNETES_VALUE_KEY`, `SB_KUBERNETES_FIELD_MANAGER`, `SB_KUBERNETES_ANNOTATION_ALLOWLIST`, `SB_KUBERNETES_TIMEOUT_SECONDS` |
 | `azure-kv` | `SB_AZURE_VAULT_URL` (required), `SB_AZURE_AUTH_METHOD`, `SB_AZURE_CLIENT_ID`, `SB_AZURE_TENANT_ID`, `SB_AZURE_LABEL_ALLOWLIST`, `SB_AZURE_INCLUDE_MANAGED`, `SB_AZURE_ALLOW_BINARY`, `SB_AZURE_TAG_FILTER` |
+| `aws-ps` | `SB_AWS_PS_REGION` and `SB_AWS_PS_PATH_PREFIX` (both required), `SB_AWS_PS_ROLE_ARN`, `SB_AWS_PS_ENDPOINT`, `SB_AWS_PS_RECURSIVE`, `SB_AWS_PS_TAGS`, `SB_AWS_PS_TAG_FILTER`, `SB_AWS_PS_LABEL_ALLOWLIST`, `SB_AWS_PS_TIER`, `SB_AWS_PS_KMS_KEY_ID`, `SB_AWS_PS_ALLOW_PLAINTEXT` |
 
-`SB_AWS_TAG_FILTER`, `SB_GCP_LABEL_FILTER` and `SB_AZURE_TAG_FILTER` are
-JSON objects. The other list-valued vars are comma-separated, so
-`helm --set` can carry them without escaping.
+`SB_AWS_TAG_FILTER`, `SB_GCP_LABEL_FILTER`, `SB_AZURE_TAG_FILTER` and
+`SB_AWS_PS_TAG_FILTER` are JSON objects. The other list-valued vars are
+comma-separated, so `helm --set` can carry them without escaping.
+
+`aws-ps` carries its own `SB_AWS_PS_*` prefix rather than sharing the
+`aws-sm` variables, because `endpoint` is per service: a VPC endpoint for
+Secrets Manager is not the one for Systems Manager. Credentials still
+come from the same SDK chain for both.
+
+`SB_AWS_PS_PATH_PREFIX` is required and is the enumeration boundary.
+Parameter Store names form a path hierarchy, IAM policies are written
+against it, and without one a list would enumerate every parameter in the
+account.
 
 There is no `SB_AZURE_TOKEN_FILE_PATH`. On AKS the workload-identity
 webhook sets `AZURE_FEDERATED_TOKEN_FILE` and the SDK reads it, and the
@@ -191,8 +202,12 @@ it.
 Provider credentials come from the platform (IRSA, instance role, Vault
 Kubernetes auth, GKE workload identity, Azure workload or managed
 identity, the pod ServiceAccount), never from a job. A job payload may
-narrow what the agent reaches, through `tagFilter` on `aws-sm` and
-`azure-kv` and `labelFilter` on `gcp-sm`; it may never widen it. The `kubernetes` provider accepts nothing from a payload at
+narrow what the agent reaches, through `tagFilter` on `aws-sm`,
+`azure-kv` and `aws-ps`, and `labelFilter` on `gcp-sm`; it may never
+widen it. On `aws-ps`, `allowPlaintext` is refused in a payload for a
+different reason: it steers nothing, but it permits overwriting a
+plaintext `String` parameter, which is an operator's decision and never a
+requester's. The `kubernetes` provider accepts nothing from a payload at
 all, because it has no narrowing key to offer: a ref's scope already
 carries the namespace and the connector checks it against
 `SB_KUBERNETES_NAMESPACE_ALLOWLIST` on every call.
