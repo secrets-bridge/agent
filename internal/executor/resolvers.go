@@ -35,6 +35,7 @@ import (
 	"strings"
 
 	"github.com/secrets-bridge/core/providers"
+	"github.com/secrets-bridge/core/providers/awsparameterstore"
 	"github.com/secrets-bridge/core/providers/awssecretsmanager"
 	"github.com/secrets-bridge/core/providers/azurekeyvault"
 	"github.com/secrets-bridge/core/providers/gcpsecretmanager"
@@ -382,6 +383,7 @@ func ResolverByType(ctx context.Context) ProviderResolver {
 	resolvers := map[string]ProviderResolver{
 		vault.Kind:             VaultResolver(ctx),
 		awssecretsmanager.Kind: AWSSecretsManagerResolver(ctx),
+		awsparameterstore.Kind: AWSParameterStoreResolver(ctx),
 		gcpsecretmanager.Kind:  GCPSecretManagerResolver(ctx),
 		kubernetessecret.Kind:  KubernetesSecretResolver(ctx),
 		azurekeyvault.Kind:     AzureKeyVaultResolver(ctx),
@@ -737,6 +739,149 @@ func mergeAzureConfig(payload map[string]any) (providers.Config, error) {
 
 	if !hasKey(out, azurekeyvault.ConfigVaultURL) {
 		return nil, errors.New("azure-kv: vault URL not configured — set SB_AZURE_VAULT_URL")
+	}
+	return out, nil
+}
+
+// Env vars the AWS Parameter Store resolver consults. They carry their
+// own SB_AWS_PS_ prefix rather than sharing the aws-sm ones, because
+// endpoint is per-service: a VPC endpoint for Secrets Manager is not the
+// one for Systems Manager, so folding them together would quietly send
+// one service's traffic to the other's endpoint.
+//
+// Credentials come from the standard AWS SDK chain (IRSA, instance role,
+// AWS_* env, shared profile), the same as aws-sm. There is no credential
+// env var of ours.
+const (
+	EnvAWSPSRegion         = "SB_AWS_PS_REGION"
+	EnvAWSPSRoleArn        = "SB_AWS_PS_ROLE_ARN"
+	EnvAWSPSEndpoint       = "SB_AWS_PS_ENDPOINT"
+	EnvAWSPSPathPrefix     = "SB_AWS_PS_PATH_PREFIX"
+	EnvAWSPSRecursive      = "SB_AWS_PS_RECURSIVE"
+	EnvAWSPSTags           = "SB_AWS_PS_TAGS"
+	EnvAWSPSTagFilter      = "SB_AWS_PS_TAG_FILTER"
+	EnvAWSPSLabelAllowlist = "SB_AWS_PS_LABEL_ALLOWLIST"
+	EnvAWSPSTier           = "SB_AWS_PS_TIER"
+	EnvAWSPSKMSKeyID       = "SB_AWS_PS_KMS_KEY_ID"
+	EnvAWSPSAllowPlaintext = "SB_AWS_PS_ALLOW_PLAINTEXT"
+)
+
+// awsPSCredentialKeys are credential literals. The connector takes none
+// of them, but refusing the likely names closes the door before a future
+// core change opens it.
+var awsPSCredentialKeys = map[string]struct{}{
+	"awsAccessKeyID":     {},
+	"awsSecretAccessKey": {},
+	"awsSessionToken":    {},
+	"accessKeyID":        {},
+	"secretAccessKey":    {},
+	"sessionToken":       {},
+	"credentials":        {},
+}
+
+// awsPSSteeringKeys name where the agent connects, what it may reach, or
+// what safety it is willing to give up.
+//
+// pathPrefix is the one that matters most. Parameter Store names form a
+// path hierarchy, and the prefix is the enumeration boundary the
+// connector enforces on every ref; a payload that could set it would let
+// a requester read another tenant's tree outright.
+//
+// allowPlaintext belongs here too, even though it steers nothing. It
+// permits overwriting a String parameter, which leaves the value
+// readable to anyone with ssm:GetParameter. That is an operator's
+// decision to make, never a requester's.
+var awsPSSteeringKeys = map[string]struct{}{
+	awsparameterstore.ConfigRegion:         {},
+	awsparameterstore.ConfigRoleArn:        {},
+	awsparameterstore.ConfigEndpoint:       {},
+	awsparameterstore.ConfigPathPrefix:     {},
+	awsparameterstore.ConfigRecursive:      {},
+	awsparameterstore.ConfigTags:           {},
+	awsparameterstore.ConfigLabelAllowlist: {},
+	awsparameterstore.ConfigTier:           {},
+	awsparameterstore.ConfigKMSKeyID:       {},
+	awsparameterstore.ConfigAllowPlaintext: {},
+}
+
+// AWSParameterStoreResolver builds a Parameter Store provider from agent
+// env plus the narrow slice of the job payload that may only narrow what
+// the agent reaches.
+func AWSParameterStoreResolver(ctx context.Context) ProviderResolver {
+	return func(providerType string, config map[string]any) (providers.Provider, error) {
+		if providerType != awsparameterstore.Kind {
+			return nil, fmt.Errorf("aws-ps resolver received providerType=%q", providerType)
+		}
+		merged, err := mergeAWSPSConfig(config)
+		if err != nil {
+			return nil, err
+		}
+		return awsparameterstore.New(ctx, merged)
+	}
+}
+
+func mergeAWSPSConfig(payload map[string]any) (providers.Config, error) {
+	out := providers.Config{}
+
+	setIfEnv := func(key, env string) {
+		if v := os.Getenv(env); v != "" {
+			out[key] = v
+		}
+	}
+	setIfEnv(awsparameterstore.ConfigRegion, EnvAWSPSRegion)
+	setIfEnv(awsparameterstore.ConfigRoleArn, EnvAWSPSRoleArn)
+	setIfEnv(awsparameterstore.ConfigEndpoint, EnvAWSPSEndpoint)
+	setIfEnv(awsparameterstore.ConfigPathPrefix, EnvAWSPSPathPrefix)
+	setIfEnv(awsparameterstore.ConfigRecursive, EnvAWSPSRecursive)
+	setIfEnv(awsparameterstore.ConfigTags, EnvAWSPSTags)
+	setIfEnv(awsparameterstore.ConfigTier, EnvAWSPSTier)
+	setIfEnv(awsparameterstore.ConfigKMSKeyID, EnvAWSPSKMSKeyID)
+	setIfEnv(awsparameterstore.ConfigAllowPlaintext, EnvAWSPSAllowPlaintext)
+
+	if allow := splitList(os.Getenv(EnvAWSPSLabelAllowlist)); len(allow) > 0 {
+		out[awsparameterstore.ConfigLabelAllowlist] = allow
+	}
+
+	var envFilter map[string]string
+	if raw := os.Getenv(EnvAWSPSTagFilter); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &envFilter); err != nil {
+			return nil, fmt.Errorf("aws-ps: %s must be a JSON object of {tag: value} pairs: %w", EnvAWSPSTagFilter, err)
+		}
+	}
+
+	var payloadFilter map[string]string
+	for k, v := range payload {
+		switch {
+		case isKey(awsPSCredentialKeys, k):
+			return nil, fmt.Errorf("aws-ps: %q MUST NOT be passed via job payload (use the SDK credential chain)", k)
+		case isKey(awsPSSteeringKeys, k):
+			return nil, fmt.Errorf("aws-ps: connection-steering key %q MUST NOT be passed via job payload (pinned from agent env)", k)
+		case k == awsparameterstore.ConfigTagFilter:
+			pf, err := payloadStringMap("aws-ps", "tag", v)
+			if err != nil {
+				return nil, err
+			}
+			payloadFilter = pf
+		default:
+			return nil, fmt.Errorf("aws-ps: key %q is not accepted in the job payload", k)
+		}
+	}
+
+	merged, err := mergeNarrowingFilters("aws-ps", EnvAWSPSTagFilter, "tag", envFilter, payloadFilter)
+	if err != nil {
+		return nil, err
+	}
+	if len(merged) > 0 {
+		out[awsparameterstore.ConfigTagFilter] = merged
+	}
+
+	if !hasKey(out, awsparameterstore.ConfigRegion) {
+		return nil, errors.New("aws-ps: region not configured — set SB_AWS_PS_REGION")
+	}
+	// The connector requires this too, but failing here names the env
+	// var an operator actually sets rather than the config key.
+	if !hasKey(out, awsparameterstore.ConfigPathPrefix) {
+		return nil, errors.New("aws-ps: path prefix not configured — set SB_AWS_PS_PATH_PREFIX; without it a list would enumerate every parameter in the account")
 	}
 	return out, nil
 }

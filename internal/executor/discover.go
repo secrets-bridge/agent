@@ -3,19 +3,19 @@
 // DiscoverExecutor turns a claimed `discover` job into a CP-side
 // upsert of the provider's currently-visible secrets. The flow:
 //
-//   1. Validate cluster identity (SB_CLUSTER_NAME must be set on the
-//      agent — discovery is meaningless without it).
-//   2. Parse job.Payload to extract target provider info + the scope
-//      to enumerate.
-//   3. Resolve the provider via the same ResolverByType used by
-//      PatchExecutor — every wired provider supports both flows.
-//   4. provider.ListMetadata(scope) → []SecretMetadata. Each entry
-//      carries the provider's native tags translated into Labels
-//      by the core/providers connector (Vault custom_metadata; AWS
-//      Secrets Manager Tags; etc.).
-//   5. Map each SecretMetadata into a SecretBulkItem, preserving
-//      Labels verbatim so the CP's GIN index can find them later.
-//   6. POST the batch to the CP via client.PostSecretsBulk.
+//  1. Validate cluster identity (SB_CLUSTER_NAME must be set on the
+//     agent — discovery is meaningless without it).
+//  2. Parse job.Payload to extract target provider info + the scope
+//     to enumerate.
+//  3. Resolve the provider via the same ResolverByType used by
+//     PatchExecutor — every wired provider supports both flows.
+//  4. provider.ListMetadata(scope) → []SecretMetadata. Each entry
+//     carries the provider's native tags translated into Labels
+//     by the core/providers connector (Vault custom_metadata; AWS
+//     Secrets Manager Tags; etc.).
+//  5. Map each SecretMetadata into a SecretBulkItem, preserving
+//     Labels verbatim so the CP's GIN index can find them later.
+//  6. POST the batch to the CP via client.PostSecretsBulk.
 //
 // Hard rules inside the executor:
 //   - NO value bytes ever travel through this flow. core/providers
