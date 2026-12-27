@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/prometheus/client_golang v1.25.0
 	github.com/secrets-bridge/core v0.0.0-20261217175350-ae10e5e9b346
-	golang.org/x/crypto v0.61.0
+	golang.org/x/crypto v0.62.0
 )
 
 require (
