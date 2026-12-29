@@ -55,6 +55,16 @@ const (
 	EnvVaultKVPrefix            = "SB_VAULT_KV_PREFIX"
 	EnvVaultKubernetesRole      = "SB_VAULT_KUBERNETES_ROLE"
 	EnvVaultKubernetesMountPath = "SB_VAULT_KUBERNETES_MOUNT_PATH"
+	// EnvVaultListPageSize is the server's LIST page size, for a
+	// Vault-compatible implementation that paginates where real Vault
+	// does not. core#48 added the guard; without this nothing could turn
+	// it on, so a directory at the page size was still reported as
+	// complete.
+	//
+	// Leave unset against real Vault, which returns every key in one
+	// call: a directory holding exactly this many keys would otherwise
+	// become an error.
+	EnvVaultListPageSize = "SB_VAULT_LIST_PAGE_SIZE"
 )
 
 // kubernetesSATokenPath is the projected ServiceAccount token path the
@@ -71,7 +81,11 @@ const kubernetesSATokenPath = "/var/run/secrets/kubernetes.io/serviceaccount/tok
 // (AGT-01). The credential literal (token) is refused separately with a
 // dedicated message.
 var vaultSteeringKeys = map[string]struct{}{
-	vault.ConfigAddress:             {},
+	vault.ConfigAddress: {},
+	// Describes the server, not what the agent may reach. A payload that
+	// could lower it would manufacture a false truncation error, and one
+	// that could raise it would hide a real short read.
+	vault.ConfigListPageSize:        {},
 	vault.ConfigNamespace:           {},
 	vault.ConfigAuthMethod:          {},
 	vault.ConfigKubernetesRole:      {},
@@ -150,6 +164,7 @@ func mergeVaultConfig(payload map[string]any) (providers.Config, error) {
 	setIfEnv(vault.ConfigNamespace, EnvVaultNamespace)
 	setIfEnv(vault.ConfigKubernetesRole, EnvVaultKubernetesRole)
 	setIfEnv(vault.ConfigKubernetesMountPath, EnvVaultKubernetesMountPath)
+	setIfEnv(vault.ConfigListPageSize, EnvVaultListPageSize)
 
 	// KV layout: pinned from env too (AGT-N-01). The mount is always set
 	// explicitly so "unset" means core's default mount, not "whatever a

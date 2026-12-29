@@ -260,3 +260,61 @@ func TestResolverByType_UnknownProviderFallsBack(t *testing.T) {
 		t.Fatalf("got %v want NotConfiguredResolver fall-through", err)
 	}
 }
+
+// --- SB_VAULT_LIST_PAGE_SIZE (core#48) ---------------------------------
+
+// core#48 added the truncation guard to the connector, but nothing could
+// turn it on: the resolver had no env var and its payload allowlist
+// refuses unknown keys, so a Vault-compatible server that paginates
+// still reported a full page as a complete directory.
+func TestVaultResolver_ListPageSizeFromEnv(t *testing.T) {
+	t.Setenv(executor.EnvVaultAddr, "http://localhost:8200")
+	t.Setenv(executor.EnvVaultToken, "tok")
+	t.Setenv(executor.EnvVaultListPageSize, "100")
+	if _, err := executor.VaultResolver(t.Context())(vault.Kind, nil); err != nil {
+		t.Fatalf("VaultResolver with a page size: %v", err)
+	}
+}
+
+// core names the config key in its error, which is what proves the env
+// var reaches its parser rather than being silently dropped.
+func TestVaultResolver_BadListPageSizeIsLoud(t *testing.T) {
+	for _, v := range []string{"many", "-1", "10.5"} {
+		t.Run(v, func(t *testing.T) {
+			t.Setenv(executor.EnvVaultAddr, "http://localhost:8200")
+			t.Setenv(executor.EnvVaultToken, "tok")
+			t.Setenv(executor.EnvVaultListPageSize, v)
+			_, err := executor.VaultResolver(t.Context())(vault.Kind, nil)
+			if err == nil || !strings.Contains(err.Error(), vault.ConfigListPageSize) {
+				t.Fatalf("%s=%q: got %v want an error naming %s",
+					executor.EnvVaultListPageSize, v, err, vault.ConfigListPageSize)
+			}
+		})
+	}
+}
+
+// Real Vault returns every key in one call, so the guard has to stay off
+// unless an operator says the server paginates. A directory holding
+// exactly 100 keys must not become an error on Vault itself.
+func TestVaultResolver_ListPageSizeUnsetByDefault(t *testing.T) {
+	t.Setenv(executor.EnvVaultAddr, "http://localhost:8200")
+	t.Setenv(executor.EnvVaultToken, "tok")
+	if _, err := executor.VaultResolver(t.Context())(vault.Kind, nil); err != nil {
+		t.Fatalf("VaultResolver without a page size: %v", err)
+	}
+}
+
+// The page size describes the server, not what the agent may reach.
+// Lowering it from a payload would manufacture a false truncation error;
+// raising it would hide a real short read. Either way a requester must
+// not touch it.
+func TestVaultResolver_ListPageSizeInPayloadRefused(t *testing.T) {
+	t.Setenv(executor.EnvVaultAddr, "http://localhost:8200")
+	t.Setenv(executor.EnvVaultToken, "tok")
+	t.Setenv(executor.EnvVaultListPageSize, "100")
+	_, err := executor.VaultResolver(t.Context())(vault.Kind,
+		map[string]any{vault.ConfigListPageSize: 10})
+	if err == nil || !strings.Contains(err.Error(), "connection-steering key") {
+		t.Fatalf("got %v want refusal of a payload page size", err)
+	}
+}
