@@ -123,11 +123,38 @@ func (p PatchExecutor) Execute(ctx context.Context, job *client.Job) client.JobO
 	// makes re-runs idempotent.
 	existing, err := readExistingBundle(ctx, provider, ref)
 	if err != nil {
+		if errors.Is(err, ErrNotKeyValue) {
+			// Named without the provider's error text, which can quote
+			// the value. The ref is enough to find it.
+			return fail("refusing to patch " + payload.TargetSecretRef + ": " + ErrNotKeyValue.Error())
+		}
 		return fail("read existing bundle: " + err.Error())
 	}
+	// A patched value is written as a JSON string. Marshalling it here
+	// escapes whatever the value contains, so a quote or a backslash in
+	// a password cannot break the bundle.
+	//
+	// Setting a number or a boolean THROUGH a patch is a separate
+	// feature: the wrap carries bytes with no type, so there is nothing
+	// to tell "5432" the string from 5432 the number. Untouched keys
+	// keep whatever type they already had.
 	for k, v := range bundleUpdates {
-		existing[k] = string(v)
+		raw, err := json.Marshal(string(v))
+		if err != nil {
+			// Never include err: it can quote the value.
+			return fail("encode value for key " + k)
+		}
+		existing[k] = raw
 	}
+	// Each value in `existing` is a copy of secret material, including
+	// the untouched ones read back from the provider. encoding/json
+	// copies into a RawMessage rather than aliasing the input, so
+	// zeroing v.Bytes above did not cover these.
+	defer func() {
+		for _, raw := range existing {
+			client.Zero(raw)
+		}
+	}()
 	merged, err := json.Marshal(existing)
 	if err != nil {
 		return fail("marshal merged bundle: " + err.Error())
@@ -202,36 +229,51 @@ func parsePatchPayload(raw map[string]any) (*patchPayload, error) {
 // downstream Marshal is well-defined. Providers that need richer
 // types can override this by re-encoding before PutValue — for now
 // flat string maps cover the patch flow's usage.
-func readExistingBundle(ctx context.Context, p providers.Provider, ref providers.SecretRef) (map[string]string, error) {
+// ErrNotKeyValue is returned when the secret being patched does not
+// hold a JSON object, so there are no keys to merge into.
+//
+// The old behaviour was to return an empty map and carry on, which
+// replaced the whole value with just the patched keys and reported
+// success. A plain-text secret of "hunter2" came back as
+// {"name":"new"}, with nothing in the job result to say the original
+// was gone.
+var ErrNotKeyValue = errors.New("the current value is not a JSON object; refusing to overwrite it")
+
+// readExistingBundle reads the secret being patched as raw JSON members.
+//
+// Values are kept as json.RawMessage rather than decoded, because
+// decoding into map[string]any and re-encoding changed the type of every
+// key the patch was not asked to touch: 5432 became "5432", true became
+// "true", a list became its own JSON text, and null became the string
+// "null". Worse, an integer larger than 2^53 came back wrong, because it
+// passed through float64: 9007199254740993 was written as
+// 9007199254740992. An application reading a number, a boolean or a list
+// could fail on its next restart, and nothing reported a problem.
+//
+// RawMessage round-trips each untouched value byte for byte, so only the
+// keys named by the patch can change.
+func readExistingBundle(ctx context.Context, p providers.Provider, ref providers.SecretRef) (map[string]json.RawMessage, error) {
 	v, err := p.GetValue(ctx, ref)
 	if err != nil {
 		if errors.Is(err, providers.ErrNotFound) {
-			return map[string]string{}, nil
+			// A secret that does not exist yet has nothing to preserve.
+			return map[string]json.RawMessage{}, nil
 		}
 		return nil, err
 	}
 	defer client.Zero(v.Bytes)
 
-	var raw map[string]any
-	if err := json.Unmarshal(v.Bytes, &raw); err != nil {
-		// Non-JSON existing bundle — treat as opaque and overwrite.
-		// Providers that store a raw blob (not a kv map) get a fresh
-		// JSON bundle written. Acceptable; the patch flow's contract
-		// is that target_secret_ref points at a kv-style secret.
-		return map[string]string{}, nil
+	var bundle map[string]json.RawMessage
+	// Anything that is not a JSON object fails here: plain text, a JSON
+	// string, a list, an empty value. `null` unmarshals into a nil map
+	// rather than erroring, so it needs its own check.
+	//
+	// The unmarshal error is deliberately NOT wrapped: encoding/json
+	// quotes the offending input, which is the secret value.
+	if err := json.Unmarshal(v.Bytes, &bundle); err != nil || bundle == nil {
+		return nil, ErrNotKeyValue
 	}
-	out := make(map[string]string, len(raw))
-	for k, val := range raw {
-		switch t := val.(type) {
-		case string:
-			out[k] = t
-		default:
-			// Best-effort stringify so the merge is well-defined.
-			b, _ := json.Marshal(t)
-			out[k] = string(b)
-		}
-	}
-	return out, nil
+	return bundle, nil
 }
 
 func fail(msg string) client.JobOutcome {
